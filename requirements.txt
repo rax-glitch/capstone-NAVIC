@@ -1,4 +1,5 @@
-streamlit>=1.44
+streamlit>=1.37
 pandas>=2.0
-numpy>=1.26
-torch>=2.2
+numpy>=1.24
+plotly>=5.18
+torch>=2.1

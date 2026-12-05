@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import io
-import zipfile
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -11,29 +11,81 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# ----------------------------------------------------------------------------
+# Constants
+# ----------------------------------------------------------------------------
 F_L5 = 1176.45e6
 F_S = 2492.028e6
 DISPERSION_FACTOR = 40.3 * ((1.0 / F_L5**2) - (1.0 / F_S**2))
-TARGET_PRN = 2
+TARGET_PRN = 2                 # slot/PRN the model weights were trained on
+DEFAULT_CHANNEL = TARGET_PRN
+N_CHANNELS = 11
 WINDOW_LEN = 60
 STRIDE = 15
 ROLLING_WINDOW = 900
 ROLLING_MIN_PERIODS = 60
-GPS_EPOCH = datetime(1980, 1, 6, tzinfo=timezone.utc)
+PROB_THRESHOLD = 0.5
+LOCK_MIN_S = 30
+SLIP_JUMP_M = 50.0
+S4_WINDOW = 60
+S4_MIN_PERIODS = 45
+
+# IRNSS System Time (IRNSST): week 0 starts 22 Aug 1999 00:00 (= GPS week 1024).
+# Naive datetimes in this module are on the IRNSST scale, NOT UTC.
+IRNSS_EPOCH = datetime(1999, 8, 22)
+IRNSS_WEEK_ROLLOVER = 1024
+# (UTC date the offset takes effect, IRNSST - UTC in seconds), newest first.
+# IRNSST has no leap seconds. Add a row if a new leap second is announced.
+LEAP_TABLE = [
+    (datetime(2017, 1, 1), 18),
+    (datetime(2015, 7, 1), 17),
+    (datetime(2012, 7, 1), 16),
+    (datetime(2009, 1, 1), 15),
+    (datetime(2006, 1, 1), 14),
+    (datetime(1999, 1, 1), 13),
+]
+IST_OFFSET_S = 5.5 * 3600
 
 
-def read_csv_upload(uploaded_file) -> pd.DataFrame:
+# ----------------------------------------------------------------------------
+# CSV reading and column handling
+# ----------------------------------------------------------------------------
+def _norm(col) -> str:
+    """Collapse tabs/newlines/repeated spaces, e.g. 'Elevation \\t\\t-2 (deg)' -> 'Elevation -2 (deg)'."""
+    return re.sub(r"\s+", " ", str(col)).strip()
+
+
+_CANON = {
+    "PRN": "prn", "CHANNO": "chan", "CHANNELTRACKINGSTATUS": "track",
+    "DOPPLER": "doppler", "CNO": "cn0", "CN0": "cn0", "AZIMUTH": "az",
+    "ELEVATION": "el", "PR": "pr", "DR": "dr", "REJECTCODE": "reject",
+    "LOCKTIME": "lock",
+}
+
+
+def channel_columns(df: pd.DataFrame, channel: int) -> dict[str, str]:
+    """Map canonical names (prn, cn0, el, ...) to the real column names of one receiver channel slot."""
+    out: dict[str, str] = {}
+    for col in df.columns:
+        m = re.match(r"^(.*?)\s*-\s*(\d+)\b", col)
+        if not m or int(m.group(2)) != channel:
+            continue
+        key = _CANON.get(re.sub(r"[^A-Z0-9]", "", m.group(1).upper()))
+        if key and key not in out:
+            out[key] = col
+    return out
+
+
+def read_csv_upload(uploaded_file, channel: int = DEFAULT_CHANNEL) -> pd.DataFrame:
     """Read a CSV without silently promoting a data row to the header."""
+    if not 1 <= channel <= N_CHANNELS:
+        raise ValueError(f"Channel slot must be 1-{N_CHANNELS}.")
     raw = uploaded_file.getvalue() if hasattr(uploaded_file, "getvalue") else uploaded_file
-    if isinstance(raw, (str, Path)):
-        df = pd.read_csv(raw)
-    else:
-        df = pd.read_csv(io.BytesIO(raw))
-    # The notebook uses normal header-row CSVs. A repeated header inside the data is not repaired.
-    df.columns = [str(c).strip() for c in df.columns]
-    if "Unnamed: 125" in df.columns and df["Unnamed: 125"].isna().all():
-        df = df.drop(columns=["Unnamed: 125"])
-    required = ["TOWC", "Week no", f"PR-{TARGET_PRN} (m)", f"Lock Time-{TARGET_PRN} (s)"]
+    df = pd.read_csv(raw) if isinstance(raw, (str, Path)) else pd.read_csv(io.BytesIO(raw))
+    df.columns = [_norm(c) for c in df.columns]
+    empty_unnamed = [c for c in df.columns if c.startswith("Unnamed") and df[c].isna().all()]
+    df = df.drop(columns=empty_unnamed)
+    required = ["TOWC", "Week no", f"PR-{channel} (m)", f"Lock Time-{channel} (s)"]
     missing = [c for c in required if c not in df.columns]
     if missing:
         raise ValueError("Missing required columns: " + ", ".join(missing))
@@ -45,23 +97,43 @@ def read_csv_upload(uploaded_file) -> pd.DataFrame:
     return df
 
 
-def resolve_gps_week(week_value: float, towc: float, era_start=2015, era_end=2016) -> int:
-    """Resolve a 10-bit GPS week number using the project's known 2015/2016 era."""
+def channel_prn_report(df_l5: pd.DataFrame, df_s: pd.DataFrame, channel: int) -> dict:
+    """Which PRN(s) does this receiver channel slot actually carry in each file?"""
+    found = {}
+    for tag, df in (("l5", df_l5), ("s", df_s)):
+        col = channel_columns(df, channel).get("prn")
+        vals = pd.to_numeric(df[col], errors="coerce").dropna().astype(int).unique().tolist() if col else []
+        found[tag] = sorted(vals)
+    single = found["l5"] == found["s"] and len(found["l5"]) == 1
+    return {"l5": found["l5"], "s": found["s"], "single_prn": single, "prn": found["l5"][0] if single else None}
+
+
+# ----------------------------------------------------------------------------
+# IRNSS time
+# ----------------------------------------------------------------------------
+def irnsst_minus_utc(t: datetime) -> int:
+    """IRNSST - UTC in whole seconds (+-1 s uncertainty on the day of a leap second)."""
+    for eff_utc, offset in LEAP_TABLE:
+        if t - timedelta(seconds=offset) >= eff_utc:
+            return offset
+    raise ValueError("IRNSST-UTC offset is only tabulated from 1999 onward.")
+
+
+def resolve_irnss_week(week_value: float, era_start: int = 2015, era_end: int = 2016) -> int:
+    """Resolve the receiver's 10-bit IRNSS week using the known campaign years."""
     week = int(week_value)
-    # The supplied receiver field is 10-bit. If it already contains a full week, retain it.
-    if week >= 1024:
+    if week >= IRNSS_WEEK_ROLLOVER:  # already a full week count
         return week
-    min_dt = datetime(era_start, 1, 1, tzinfo=timezone.utc)
-    max_dt = datetime(era_end + 1, 1, 1, tzinfo=timezone.utc)
-    min_week = int((min_dt - GPS_EPOCH).total_seconds() // 604800) - 1
-    max_week = int((max_dt - GPS_EPOCH).total_seconds() // 604800) + 1
-    candidates = [week + 1024 * k for k in range(0, 8) if min_week <= week + 1024 * k <= max_week]
+    lo = int((datetime(era_start, 1, 1) - IRNSS_EPOCH).total_seconds() // 604800) - 1
+    hi = int((datetime(era_end + 1, 1, 1) - IRNSS_EPOCH).total_seconds() // 604800) + 1
+    candidates = [week + IRNSS_WEEK_ROLLOVER * k for k in range(8) if lo <= week + IRNSS_WEEK_ROLLOVER * k <= hi]
     if len(candidates) != 1:
-        raise ValueError(f"Cannot uniquely resolve 10-bit GPS week {week} in {era_start}-{era_end}; candidates={candidates}")
+        raise ValueError(f"Cannot uniquely resolve IRNSS week {week} within {era_start}-{era_end}; candidates={candidates}")
     return candidates[0]
 
 
-def timestamp_summary(df_l5: pd.DataFrame, df_s: pd.DataFrame) -> dict:
+def validate_pair(df_l5: pd.DataFrame, df_s: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Strict TOWC checks. Never sorts, merges or drops rows to hide a problem."""
     tow_l5 = df_l5["TOWC"].to_numpy(dtype=np.int64)
     tow_s = df_s["TOWC"].to_numpy(dtype=np.int64)
     if len(tow_l5) == 0 or len(tow_s) == 0:
@@ -71,27 +143,44 @@ def timestamp_summary(df_l5: pd.DataFrame, df_s: pd.DataFrame) -> dict:
     if np.any(np.diff(tow_l5) <= 0) or np.any(np.diff(tow_s) <= 0):
         raise ValueError("TOWC is not strictly increasing in both files. Files were not reordered.")
     if not np.array_equal(tow_l5, tow_s):
-        only_l5 = np.setdiff1d(tow_l5, tow_s)
-        only_s = np.setdiff1d(tow_s, tow_l5)
+        only_l5, only_s = np.setdiff1d(tow_l5, tow_s), np.setdiff1d(tow_s, tow_l5)
         raise ValueError(f"L5/S TOWC sequences do not match (L5-only={len(only_l5)}, S-only={len(only_s)}). No rows were discarded.")
     weeks = np.concatenate([df_l5["Week no"].to_numpy(), df_s["Week no"].to_numpy()])
     if not np.all(weeks == weeks[0]):
         raise ValueError("Week no changes within the uploaded pair; automatic date inference is ambiguous.")
-    tow0 = int(tow_l5[0])
-    full_week = resolve_gps_week(float(weeks[0]), tow0)
-    start = GPS_EPOCH + timedelta(weeks=full_week, seconds=tow0)
-    end = GPS_EPOCH + timedelta(weeks=full_week, seconds=int(tow_l5[-1]))
+    return tow_l5, weeks
+
+
+def timestamp_summary(df_l5: pd.DataFrame, df_s: pd.DataFrame, era_start: int = 2015, era_end: int = 2016) -> dict:
+    tow, weeks = validate_pair(df_l5, df_s)
+    week_raw = int(weeks[0])
+    irnss_week = resolve_irnss_week(week_raw, era_start, era_end)
+    tow0, tow1 = int(tow[0]), int(tow[-1])
+    base = IRNSS_EPOCH + timedelta(weeks=irnss_week)
+    start, end = base + timedelta(seconds=tow0), base + timedelta(seconds=tow1)
+    leap = irnsst_minus_utc(start)
     return {
-        "rows": len(tow_l5), "week_raw": int(weeks[0]), "week_full": full_week,
-        "tow_start": tow0, "tow_end": int(tow_l5[-1]),
-        "start_gps": start, "end_gps": end,
-        "sample_seconds": np.diff(tow_l5),
-        "missing_epochs": int(max(0, int(tow_l5[-1] - tow_l5[0] + 1) - len(tow_l5))),
+        "rows": len(tow), "week_raw": week_raw, "irnss_week": irnss_week,
+        "gps_week": irnss_week + IRNSS_WEEK_ROLLOVER,  # reference only: same instant on the GPS week count
+        "tow_start": tow0, "tow_end": tow1,
+        "start_irnsst": start, "end_irnsst": end,
+        "irnsst_minus_utc_s": leap,
+        "start_utc": start - timedelta(seconds=leap), "end_utc": end - timedelta(seconds=leap),
+        "missing_epochs": int(max(0, tow1 - tow0 + 1 - len(tow))),
         "hour_of_day": int((tow0 % 86400) // 3600),
-        "gps_weekday_index": int((tow0 % 604800) // 86400),
+        "weekday_index": int((tow0 % 604800) // 86400),
     }
 
 
+def display_shift_seconds(meta: dict, scale: str) -> int:
+    """Seconds to add to IRNSST to show the chosen scale: 'IRNSST', 'UTC' or 'IST'."""
+    leap = meta["irnsst_minus_utc_s"]
+    return {"IRNSST": 0, "UTC": -leap, "IST": int(-leap + IST_OFFSET_S)}[scale]
+
+
+# ----------------------------------------------------------------------------
+# Gated DeltaNet (unchanged from the notebook)
+# ----------------------------------------------------------------------------
 class StableGatedDeltaBlock(nn.Module):
     def __init__(self, d_in=2, d_state=16):
         super().__init__()
@@ -143,48 +232,146 @@ def load_model(weight_path: str | Path) -> StableGatedDeltaNet:
     return model
 
 
-def preprocess_hour(df_l5: pd.DataFrame, df_s: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
-    """Notebook-faithful process_single_hour preprocessing; independently per uploaded hour."""
-    # Validate exact sequence first. Never merge/sort/drop duplicates to conceal ambiguity.
-    timestamp_summary(df_l5, df_s)
-    pr_col = f"PR-{TARGET_PRN} (m)"
-    lock_col = f"Lock Time-{TARGET_PRN} (s)"
-    lock_mask = (df_l5[lock_col] >= 30) & (df_s[lock_col] >= 30)
-    pr_diff = (df_l5[pr_col] - df_s[pr_col]).where(lock_mask, np.nan)
+# ----------------------------------------------------------------------------
+# sTEC preprocessing (notebook-faithful) and model inference
+# ----------------------------------------------------------------------------
+def preprocess_hour(df_l5: pd.DataFrame, df_s: pd.DataFrame, channel: int = DEFAULT_CHANNEL) -> tuple[pd.DataFrame, np.ndarray]:
+    """Notebook process_single_hour preprocessing, independent per uploaded hour."""
+    validate_pair(df_l5, df_s)
+    pr_col, lock_col = f"PR-{channel} (m)", f"Lock Time-{channel} (s)"
+    lock_mask = (df_l5[lock_col] >= LOCK_MIN_S) & (df_s[lock_col] >= LOCK_MIN_S)
+    pr_diff_raw = df_l5[pr_col] - df_s[pr_col]
+    pr_diff = pr_diff_raw.where(lock_mask, np.nan)
     step_diff = pr_diff.diff().abs()
-    pr_diff_clean = pr_diff.mask(step_diff > 50).interpolate(method="linear").bfill().ffill()
+    slip = (step_diff > SLIP_JUMP_M).fillna(False)
+    pr_diff_clean = pr_diff.mask(step_diff > SLIP_JUMP_M).interpolate(method="linear").bfill().ffill()
     if pr_diff_clean.isna().all() or pr_diff_clean.std() == 0:
         raise ValueError("Cleaned dual-frequency pseudorange difference is empty or constant; no inference performed.")
-    stec = (pr_diff_clean / DISPERSION_FACTOR) / 1e16
+    stec = (pr_diff_clean / DISPERSION_FACTOR) / 1e16  # TECU, relative (includes DCBs)
     rolling_mu = stec.rolling(window=ROLLING_WINDOW, min_periods=ROLLING_MIN_PERIODS).mean().bfill().ffill()
     rolling_sigma = stec.rolling(window=ROLLING_WINDOW, min_periods=ROLLING_MIN_PERIODS).std().bfill().ffill()
     delta_stec = stec - rolling_mu
     scaled_signal = delta_stec / (rolling_sigma + 1e-4)
     signal_diff = scaled_signal.diff().fillna(0.0)
-    tensor_rows = np.column_stack([scaled_signal.to_numpy(), signal_diff.to_numpy()]).astype(np.float32)
-    if not np.isfinite(tensor_rows).all():
+    features = np.column_stack([scaled_signal.to_numpy(), signal_diff.to_numpy()]).astype(np.float32)
+    if not np.isfinite(features).all():
         raise ValueError("Preprocessing produced non-finite model inputs; inference stopped.")
-    return pd.DataFrame({"TOWC": df_l5["TOWC"].astype(int), "sTEC_raw": stec, "scaled_delta_sTEC": scaled_signal}), tensor_rows
+    frame = pd.DataFrame({
+        "TOWC": df_l5["TOWC"].astype(int).to_numpy(),
+        "pr_diff_raw": pr_diff_raw.to_numpy(), "pr_diff_clean": pr_diff_clean.to_numpy(),
+        "lock_ok": lock_mask.to_numpy(), "slip": slip.to_numpy(),
+        "sTEC": stec.to_numpy(), "sTEC_background": rolling_mu.to_numpy(),
+        "delta_sTEC": delta_stec.to_numpy(), "scaled_delta_sTEC": scaled_signal.to_numpy(),
+    })
+    return frame, features
 
 
-def infer_hour(df_l5: pd.DataFrame, df_s: pd.DataFrame, model: nn.Module) -> tuple[pd.DataFrame, dict]:
-    frame, features = preprocess_hour(df_l5, df_s)
+def _score_windows(features: np.ndarray, frame: pd.DataFrame, model: nn.Module) -> tuple[pd.DataFrame, dict]:
     if len(features) <= WINDOW_LEN:
         raise ValueError(f"This upload has {len(features)} rows; the notebook requires more than {WINDOW_LEN} rows to form windows.")
-    windows = [features[start:start + WINDOW_LEN] for start in range(0, len(features) - WINDOW_LEN, STRIDE)]
-    x = torch.tensor(np.stack(windows), dtype=torch.float32)
+    starts = np.arange(0, len(features) - WINDOW_LEN, STRIDE)  # notebook loop: excludes a window starting at n-60
+    x = torch.tensor(np.stack([features[s:s + WINDOW_LEN] for s in starts]), dtype=torch.float32)
     with torch.no_grad():
-        probs = torch.sigmoid(model(x)).squeeze(-1).cpu().numpy()
+        logits = model(x).squeeze(-1)
+        probs = torch.sigmoid(logits).cpu().numpy()
+        logits = logits.cpu().numpy()
+    towc = frame["TOWC"].to_numpy()
     results = pd.DataFrame({
         "window_index": np.arange(len(probs)),
-        "start_towc": [int(frame.iloc[i * STRIDE]["TOWC"]) for i in range(len(probs))],
-        "end_towc": [int(frame.iloc[i * STRIDE + WINDOW_LEN - 1]["TOWC"]) for i in range(len(probs))],
-        "probability": probs,
-        "prediction": (probs >= 0.5).astype(int),
+        "start_towc": towc[starts], "end_towc": towc[starts + WINDOW_LEN - 1],
+        "logit": logits, "probability": probs,
+        "prediction": (probs >= PROB_THRESHOLD).astype(int),
     })
     summary = {
-        "windows": len(probs), "anomaly_windows": int((probs >= 0.5).sum()),
+        "windows": len(probs), "anomaly_windows": int((probs >= PROB_THRESHOLD).sum()),
         "max_probability": float(np.max(probs)), "mean_probability": float(np.mean(probs)),
-        "threshold": 0.5, "input_shape": list(x.shape),
+        "threshold": PROB_THRESHOLD, "input_shape": list(x.shape),
     }
     return results, summary
+
+
+def infer_hour(df_l5: pd.DataFrame, df_s: pd.DataFrame, model: nn.Module, channel: int = DEFAULT_CHANNEL) -> tuple[pd.DataFrame, dict]:
+    frame, features = preprocess_hour(df_l5, df_s, channel)
+    return _score_windows(features, frame, model)
+
+
+# ----------------------------------------------------------------------------
+# Receiver parameters (C/N0, S4 proxy, geometry, tracking, ranging)
+# ----------------------------------------------------------------------------
+def s4_proxy(cn0_dbhz: pd.Series, window: int = S4_WINDOW, min_periods: int = S4_MIN_PERIODS) -> pd.Series:
+    """Amplitude-scintillation proxy from 1 Hz C/N0: std(SI)/mean(SI) over a centred window, SI = 10^(C/N0/10).
+
+    Not a true 50 Hz S4: 1 Hz receiver-averaged C/N0 smooths fast fading, so it underestimates S4.
+    No ambient-noise correction is applied.
+    """
+    si = 10 ** (cn0_dbhz.where(cn0_dbhz > 0) / 10.0)
+    mean = si.rolling(window, min_periods=min_periods, center=True).mean()
+    std = si.rolling(window, min_periods=min_periods, center=True).std(ddof=0)
+    return std / mean
+
+
+def _channel_frame(df: pd.DataFrame, channel: int) -> pd.DataFrame:
+    out = pd.DataFrame({"TOWC": df["TOWC"].astype(int).to_numpy()})
+    for key, col in channel_columns(df, channel).items():
+        out[key] = pd.to_numeric(df[col], errors="coerce").to_numpy()
+    return out
+
+
+def compute_parameters(df_l5: pd.DataFrame, df_s: pd.DataFrame, channel: int = DEFAULT_CHANNEL) -> pd.DataFrame:
+    a, b = _channel_frame(df_l5, channel), _channel_frame(df_s, channel)
+    p = pd.DataFrame({"TOWC": a["TOWC"]})
+    for tag, src in (("l5", a), ("s", b)):
+        for key in ("prn", "track", "doppler", "cn0", "pr", "dr", "reject", "lock"):
+            if key in src:
+                p[f"{key}_{tag}"] = src[key]
+        for key in ("pr", "dr"):  # relative to first valid value; absolute values are ~1e7 m and unreadable
+            if key in src and src[key].notna().any():
+                p[f"{key}_rel_{tag}"] = src[key] - src[key].dropna().iloc[0]
+        if "cn0" in src:
+            p[f"s4_{tag}"] = s4_proxy(src["cn0"])
+    for key in ("el", "az"):  # geometry from the L5 file
+        if key in a:
+            p[key] = a[key]
+    return p
+
+
+def analyse_hour(df_l5: pd.DataFrame, df_s: pd.DataFrame, model: nn.Module, channel: int = DEFAULT_CHANNEL) -> dict:
+    """Full per-hour analysis: predictions, summary and a 1 Hz epoch table (sTEC + receiver parameters)."""
+    frame, features = preprocess_hour(df_l5, df_s, channel)
+    predictions, summary = _score_windows(features, frame, model)
+    params = compute_parameters(df_l5, df_s, channel)
+    epochs = pd.concat([frame, params.drop(columns=["TOWC"])], axis=1)
+    return {"predictions": predictions, "summary": summary, "epochs": epochs}
+
+
+# ----------------------------------------------------------------------------
+# Rule-based state evaluation ("Evaluating State" block of the flowchart)
+# ----------------------------------------------------------------------------
+STATE_NAMES = ["Quiet", "Disturbed", "Severe"]
+# (moderate, severe). Placeholders: calibrate against your own quiet-day statistics.
+DEFAULT_STATE_THRESHOLDS = {"ml_fraction": (0.10, 0.40), "dstec_tecu": (3.0, 6.0), "s4": (0.30, 0.60)}
+
+
+def _level(value, pair) -> int | None:
+    if value is None or not np.isfinite(value):
+        return None
+    return 2 if value >= pair[1] else 1 if value >= pair[0] else 0
+
+
+def evaluate_state(summary: dict, epochs: pd.DataFrame, thresholds: dict | None = None, spike_sigma: float = 3.0) -> dict:
+    th = {**DEFAULT_STATE_THRESHOLDS, **(thresholds or {})}
+    rows = [
+        ("Model-positive window fraction", summary["anomaly_windows"] / max(summary["windows"], 1), th["ml_fraction"]),
+        ("Peak |ΔsTEC| (TECU)", float(epochs["delta_sTEC"].abs().max()), th["dstec_tecu"]),
+    ]
+    for tag, name in (("l5", "L5"), ("s", "S")):
+        if f"s4_{tag}" in epochs and epochs[f"s4_{tag}"].notna().any():
+            rows.append((f"Peak S4 proxy, {name}", float(epochs[f"s4_{tag}"].max()), th["s4"]))
+    table = pd.DataFrame([{
+        "Criterion": name, "Value": round(val, 3), "Disturbed ≥": pair[0], "Severe ≥": pair[1],
+        "Level": STATE_NAMES[_level(val, pair)] if _level(val, pair) is not None else "n/a",
+    } for name, val, pair in rows])
+    levels = [_level(val, pair) for _, val, pair in rows]
+    top = max([lv for lv in levels if lv is not None], default=0)
+    spikes = int((epochs["scaled_delta_sTEC"].abs() >= spike_sigma).sum())
+    return {"level": top, "state": STATE_NAMES[top], "criteria": table, "spike_epochs": spikes, "spike_sigma": spike_sigma}

@@ -1,108 +1,221 @@
 from __future__ import annotations
 
-import hashlib
-import io
-import time
-from datetime import timezone
-
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 
-from navic_pipeline import read_csv_upload, timestamp_summary, load_model, infer_hour
+from navic_pipeline import (
+    DEFAULT_CHANNEL, DEFAULT_STATE_THRESHOLDS, N_CHANNELS, TARGET_PRN,
+    analyse_hour, channel_prn_report, display_shift_seconds, evaluate_state,
+    load_model, read_csv_upload, timestamp_summary,
+)
+from plots import geometry_figure, merge_positive_windows, ranging_figure, signal_figure, tec_figure
 
-st.set_page_config(page_title="NavIC Research Workbench", page_icon="🛰️", layout="wide")
-st.title("🛰️ NavIC / IRNSS Dual-Frequency Research Workbench")
-st.caption("Individual hourly CSV-pair upload · automatic GPS timestamp detection · Gated DeltaNet inference")
-st.info("Upload one hourly SATB_L5 + SATB_S pair at a time. The observation date and hour are inferred from Week no and TOWC; no manual date/hour entry is normally needed.")
+st.set_page_config(page_title="IRNSS Ionospheric Effects Workbench", page_icon="🛰️", layout="wide")
+st.title("🛰️ IRNSS Ionospheric Effects Research Workbench")
+st.caption(
+    "Detection and Analysis of Ionospheric Effects on IRNSS Satellite Performance · "
+    "hourly L5 + S CSV pair · IRNSS System Time (IRNSST) · Gated DeltaNet sTEC anomaly detection"
+)
+
 
 @st.cache_resource
 def get_model():
     return load_model("gated_deltanet_weights.pth.zip")
 
+
 if "hour_results" not in st.session_state:
     st.session_state.hour_results = {}
 
+# ----------------------------------------------------------------------------
+# Sidebar settings
+# ----------------------------------------------------------------------------
+with st.sidebar:
+    st.header("Analysis settings")
+    channel = int(st.number_input(
+        "Receiver channel slot", min_value=1, max_value=N_CHANNELS, value=DEFAULT_CHANNEL, step=1,
+        help="Column group (PR-n, Lock Time-n, ...) to analyse. The weights were trained on slot/PRN 2.",
+    ))
+    if channel != TARGET_PRN:
+        st.warning(f"The model was trained on PRN {TARGET_PRN}. Output for slot {channel} is not validated.")
+    time_scale = st.radio("Time axis", ["IRNSST", "UTC", "IST"], horizontal=True,
+                          help="IRNSST has no leap seconds. UTC = IRNSST minus the leap-second offset. IST = UTC + 5:30.")
+    spike_sigma = st.slider("TEC spike threshold (σ from background)", 2.0, 6.0, 3.0, 0.5)
+    with st.expander("State thresholds (Disturbed / Severe)"):
+        st.caption("Placeholders. Calibrate against quiet-day statistics before quoting results.")
+        d = DEFAULT_STATE_THRESHOLDS
+        ml_lo = st.number_input("Positive-window fraction: Disturbed ≥", 0.0, 1.0, d["ml_fraction"][0], 0.05)
+        ml_hi = st.number_input("Positive-window fraction: Severe ≥", 0.0, 1.0, d["ml_fraction"][1], 0.05)
+        te_lo = st.number_input("Peak |ΔsTEC| (TECU): Disturbed ≥", 0.0, 100.0, d["dstec_tecu"][0], 0.5)
+        te_hi = st.number_input("Peak |ΔsTEC| (TECU): Severe ≥", 0.0, 100.0, d["dstec_tecu"][1], 0.5)
+        s4_lo = st.number_input("S4 proxy: Disturbed ≥", 0.0, 2.0, d["s4"][0], 0.05)
+        s4_hi = st.number_input("S4 proxy: Severe ≥", 0.0, 2.0, d["s4"][1], 0.05)
+    with st.expander("Campaign years (week-rollover resolution)"):
+        era_start, era_end = st.slider("Observation years", 2013, 2035, (2015, 2016),
+                                       help="The receiver reports a 10-bit week. The years pick the unique matching week.")
+
+thresholds = {"ml_fraction": (ml_lo, ml_hi), "dstec_tecu": (te_lo, te_hi), "s4": (s4_lo, s4_hi)}
+
+# ----------------------------------------------------------------------------
+# 1. Upload
+# ----------------------------------------------------------------------------
+st.info("Upload one hourly SATB_L5 + SATB_S pair at a time. The observation date and hour are inferred from the "
+        "IRNSS week number and TOWC; no manual date or hour entry is needed.")
 st.subheader("1. Upload one hourly pair")
 left, right = st.columns(2)
 with left:
-    l5_file = st.file_uploader("SATB_L5 CSV", type=["csv"], key="l5_upload", help="Select the L5 file for one observation hour.")
+    l5_file = st.file_uploader("SATB_L5 CSV", type=["csv"], key="l5_upload", help="L5 file for one observation hour.")
 with right:
-    s_file = st.file_uploader("SATB_S CSV", type=["csv"], key="s_upload", help="Select the matching S-band file for the same hour.")
+    s_file = st.file_uploader("SATB_S CSV", type=["csv"], key="s_upload", help="Matching S-band file for the same hour.")
 
 if l5_file and s_file:
     try:
         if "SATB_S" in l5_file.name.upper() or "SATB_L5" in s_file.name.upper():
-            raise ValueError("The selected files appear to be in the wrong upload slots. Put SATB_L5 in the L5 slot and SATB_S in the S-band slot.")
-        l5_df = read_csv_upload(l5_file)
-        s_df = read_csv_upload(s_file)
-        meta = timestamp_summary(l5_df, s_df)
-        start = meta["start_gps"]
-        end = meta["end_gps"]
-        st.subheader("2. Automatically detected observation time")
+            raise ValueError("The files appear to be in the wrong upload slots. Put SATB_L5 in the L5 slot and SATB_S in the S slot.")
+        l5_df = read_csv_upload(l5_file, channel)
+        s_df = read_csv_upload(s_file, channel)
+        meta = timestamp_summary(l5_df, s_df, era_start, era_end)
+        start, end = meta["start_irnsst"], meta["end_irnsst"]
+
+        st.subheader("2. Detected observation time")
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("GPS date", start.strftime("%d %b %Y"))
-        m2.metric("Start (GPS)", start.strftime("%H:%M:%S"))
-        m3.metric("End (GPS)", end.strftime("%H:%M:%S"))
+        m1.metric("IRNSST date", start.strftime("%d %b %Y"))
+        m2.metric("Start (IRNSST)", start.strftime("%H:%M:%S"))
+        m3.metric("End (IRNSST)", end.strftime("%H:%M:%S"))
         m4.metric("Rows", f"{meta['rows']:,}")
-        st.caption(f"GPS week: {meta['week_full']} (receiver field: {meta['week_raw']}) · TOWC: {meta['tow_start']}–{meta['tow_end']} · inferred hour of day: {meta['hour_of_day']:02d}")
+        ist_start = meta["start_utc"] + pd.Timedelta(hours=5, minutes=30)
+        st.caption(
+            f"IRNSS week {meta['irnss_week']} (receiver field {meta['week_raw']}; GPS-count equivalent {meta['gps_week']}) · "
+            f"TOWC {meta['tow_start']}–{meta['tow_end']} · hour of day {meta['hour_of_day']:02d} · "
+            f"start in UTC {meta['start_utc']:%Y-%m-%d %H:%M:%S} (IRNSST − {meta['irnsst_minus_utc_s']} s) · "
+            f"IST {ist_start:%Y-%m-%d %H:%M:%S}"
+        )
         if meta["missing_epochs"]:
             st.warning(f"{meta['missing_epochs']} missing epochs inside this file's TOWC span. The app will not interpolate across missing timestamps or silently remove rows.")
             st.stop()
-        if not (meta["rows"] == meta["tow_end"] - meta["tow_start"] + 1):
+        if meta["rows"] != meta["tow_end"] - meta["tow_start"] + 1:
             st.warning("This is a partial or discontinuous hour. Confirm the source file contains a single continuous observation segment. No inference is run across missing epochs.")
             st.stop()
         st.success("L5/S pairing validated: TOWC sequences match exactly, are strictly increasing, and contain no duplicate timestamps.")
-        st.write("**Lock-time check (PRN 2):**")
-        lock_l5 = int((l5_df["Lock Time-2 (s)"] >= 30).sum())
-        lock_s = int((s_df["Lock Time-2 (s)"] >= 30).sum())
+
+        prn = channel_prn_report(l5_df, s_df, channel)
+        if not prn["single_prn"]:
+            st.warning(f"Channel slot {channel} does not carry a single PRN across both files (L5: {prn['l5']}, S: {prn['s']}). "
+                       "The hour mixes satellites or the PRN column is missing; do not interpret the result as one satellite.")
+        elif prn["prn"] != TARGET_PRN:
+            st.warning(f"Channel slot {channel} carries PRN {prn['prn']}, but the model was trained on PRN {TARGET_PRN}.")
+        else:
+            st.caption(f"Channel slot {channel} carries PRN {prn['prn']} in both files.")
+
+        st.write(f"**Lock-time check (channel slot {channel}):**")
+        lock_l5 = int((l5_df[f"Lock Time-{channel} (s)"] >= 30).sum())
+        lock_s = int((s_df[f"Lock Time-{channel} (s)"] >= 30).sum())
         c1, c2 = st.columns(2)
         c1.metric("L5 epochs with lock ≥ 30 s", f"{lock_l5:,} / {len(l5_df):,}")
         c2.metric("S epochs with lock ≥ 30 s", f"{lock_s:,} / {len(s_df):,}")
 
-        pair_key = f"{meta['week_full']}:{meta['tow_start']}:{meta['tow_end']}"
+        pair_key = f"{meta['irnss_week']}:{meta['tow_start']}:{meta['tow_end']}:slot{channel}"
         if pair_key in st.session_state.hour_results:
-            st.warning("An upload for this GPS time interval already exists. Choose whether to replace it.")
+            st.warning("An upload for this IRNSST interval and channel slot already exists. Choose whether to replace it.")
             replace = st.checkbox("Replace the existing result for this hour", key=f"replace_{pair_key}")
         else:
             replace = True
         if st.button("Run Gated DeltaNet inference and add this hour", type="primary", disabled=not replace):
             with st.spinner("Loading trained weights and processing this hour..."):
-                model = get_model()
-                predictions, summary = infer_hour(l5_df, s_df, model)
+                result = analyse_hour(l5_df, s_df, get_model(), channel)
                 st.session_state.hour_results[pair_key] = {
-                    "meta": meta, "predictions": predictions, "summary": summary,
-                    "l5_name": l5_file.name, "s_name": s_file.name,
+                    "meta": meta, "channel": channel, "prn": prn["prn"],
+                    "l5_name": l5_file.name, "s_name": s_file.name, **result,
                 }
-            st.success(f"Inference complete: {summary['windows']} windows processed.")
+            st.success(f"Inference complete: {result['summary']['windows']} windows processed.")
     except Exception as exc:
         st.error(f"Upload validation failed: {exc}")
 
+# ----------------------------------------------------------------------------
+# 3. Processed hours
+# ----------------------------------------------------------------------------
 st.divider()
 st.subheader("3. Uploaded and processed hours")
-if not st.session_state.hour_results:
+results = st.session_state.hour_results
+if not results:
     st.caption("No hours processed in this session yet.")
 else:
+    evals = {k: evaluate_state(v["summary"], v["epochs"], thresholds, spike_sigma) for k, v in results.items()}
     rows = []
-    for key, item in st.session_state.hour_results.items():
+    for key, item in results.items():
         m, s = item["meta"], item["summary"]
         rows.append({
-            "GPS date": m["start_gps"].strftime("%Y-%m-%d"),
-            "GPS start": m["start_gps"].strftime("%H:%M:%S"),
-            "GPS end": m["end_gps"].strftime("%H:%M:%S"),
-            "GPS week": m["week_full"], "TOWC start": m["tow_start"],
+            "IRNSST date": m["start_irnsst"].strftime("%Y-%m-%d"),
+            "IRNSST start": m["start_irnsst"].strftime("%H:%M:%S"),
+            "IRNSST end": m["end_irnsst"].strftime("%H:%M:%S"),
+            "IRNSS week": m["irnss_week"], "TOWC start": m["tow_start"],
+            "Slot / PRN": f"{item['channel']} / {item['prn'] if item['prn'] is not None else '?'}",
             "Rows": m["rows"], "Windows": s["windows"],
-            "Predicted positive windows": s["anomaly_windows"],
-            "Maximum probability": round(s["max_probability"], 4),
+            "Positive windows": s["anomaly_windows"],
+            "Max probability": round(s["max_probability"], 4),
+            "State": evals[key]["state"],
         })
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    selected_key = st.selectbox("Inspect processed hour", list(st.session_state.hour_results.keys()), format_func=lambda k: f"{st.session_state.hour_results[k]['meta']['start_gps'].strftime('%Y-%m-%d %H:%M')} GPS")
-    selected = st.session_state.hour_results[selected_key]
-    pred = selected["predictions"]
-    fig = px.line(pred, x="start_towc", y="probability", title="Gated DeltaNet window probability", labels={"start_towc": "Window start TOWC (s)", "probability": "Predicted probability"})
-    fig.add_hline(y=0.5, line_dash="dash", annotation_text="Notebook threshold = 0.5")
-    st.plotly_chart(fig, use_container_width=True)
-    st.download_button("Download selected hour predictions CSV", data=pred.to_csv(index=False).encode(), file_name="navic_gated_deltanet_predictions.csv", mime="text/csv")
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
+
+    selected_key = st.selectbox(
+        "Inspect processed hour", list(results.keys()),
+        format_func=lambda k: f"{results[k]['meta']['start_irnsst']:%Y-%m-%d %H:%M} IRNSST · slot {results[k]['channel']}",
+    )
+    item = results[selected_key]
+    meta, pred, epochs, summary = item["meta"], item["predictions"], item["epochs"], item["summary"]
+    ev = evals[selected_key]
+    shift = display_shift_seconds(meta, time_scale)
+    intervals = merge_positive_windows(pred)
+
+    # ------------------------------------------------------------------------
+    # 4. Evaluated state and diagnostics
+    # ------------------------------------------------------------------------
+    st.subheader("4. Evaluated state")
+    banner = f"Evaluated state: {ev['state']}. Rule-based on the evidence below; thresholds are set in the sidebar."
+    (st.success, st.warning, st.error)[ev["level"]](banner)
+    st.dataframe(ev["criteria"], hide_index=True)
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("TEC spike epochs", f"{ev['spike_epochs']:,}", help=f"Epochs with |ΔsTEC/σ| ≥ {spike_sigma:g}")
+    k2.metric("Model-positive windows", f"{summary['anomaly_windows']} / {summary['windows']}")
+    cn0_l5 = epochs["cn0_l5"].mean() if "cn0_l5" in epochs else float("nan")
+    cn0_s = epochs["cn0_s"].mean() if "cn0_s" in epochs else float("nan")
+    k3.metric("Mean C/N0 L5 (dB-Hz)", f"{cn0_l5:.1f}")
+    k4.metric("Mean C/N0 S (dB-Hz)", f"{cn0_s:.1f}")
+
+    tab_tec, tab_sig, tab_geo, tab_rng, tab_data = st.tabs(
+        ["TEC and model", "Signal quality", "Geometry and tracking", "Ranging", "Data and export"])
+    common = dict(shift_s=shift, scale_label=time_scale)
+    with tab_tec:
+        st.caption("Red bands mark merged model-positive windows. × markers are epochs beyond the spike threshold.")
+        st.plotly_chart(tec_figure(epochs, pred, meta, spike_sigma, **common))
+    with tab_sig:
+        st.caption("S4 proxy = std/mean of linear C/N0 over 60 s from 1 Hz data. It is not a 50 Hz S4 and underestimates fast fading.")
+        fig = signal_figure(epochs, meta, intervals, s4_levels=(s4_lo, s4_hi), **common)
+        if fig:
+            st.plotly_chart(fig)
+        else:
+            st.info("No C/N0 columns found for this slot.")
+    with tab_geo:
+        fig = geometry_figure(epochs, meta, intervals, **common)
+        if fig:
+            st.plotly_chart(fig)
+        else:
+            st.info("No geometry or tracking columns found for this slot.")
+    with tab_rng:
+        fig = ranging_figure(epochs, meta, intervals, **common)
+        if fig:
+            st.plotly_chart(fig)
+        else:
+            st.info("No ranging columns found for this slot.")
+    with tab_data:
+        st.dataframe(epochs.head(200), hide_index=True)
+        st.caption("Showing the first 200 of the 1 Hz epochs. Download for the full table.")
+        stem = f"{meta['start_irnsst']:%Y%m%d_%H%M}_slot{item['channel']}"
+        st.download_button("Download window predictions CSV", pred.to_csv(index=False).encode(),
+                           file_name=f"irnss_predictions_{stem}.csv", mime="text/csv")
+        st.download_button("Download 1 Hz epoch table CSV", epochs.to_csv(index=False).encode(),
+                           file_name=f"irnss_epochs_{stem}.csv", mime="text/csv")
+
     if st.button("Clear all session results"):
         st.session_state.hour_results = {}
         st.rerun()
@@ -110,13 +223,15 @@ else:
 
 with st.expander("Scientific method and limitations"):
     st.markdown("""
-    - Model: original notebook `StableGatedDeltaNet`, strict state-dictionary loading.
-    - PRN: 2; frequencies: L5 1176.45 MHz and S-band 2492.028 MHz.
-    - Lock mask: both bands ≥ 30 s; cycle-slip rejection: absolute adjacent pseudorange-difference jump > 50 m.
-    - sTEC conversion uses the notebook dispersion factor.
+    - Model: original notebook `StableGatedDeltaNet`, strict state-dictionary loading. Trained on PRN 2.
+    - Time: receiver week and TOWC are IRNSS System Time (week 0 = 22 Aug 1999). UTC = IRNSST − leap-second offset (16/17/18 s over 2015–2017).
+    - Frequencies: L5 1176.45 MHz and S-band 2492.028 MHz.
+    - Lock mask: both bands ≥ 30 s; cycle-slip rejection: absolute adjacent pseudorange-difference jump > 50 m (single epoch removed and interpolated).
+    - sTEC comes from the dual-frequency pseudorange difference. It is relative slant TEC: it includes satellite and receiver biases and code noise, and is not vertical TEC.
     - Rolling background: 900 samples, `min_periods=60`, recalculated independently for each uploaded hour.
     - Features: scaled detrended sTEC and its first difference.
     - Windows: 60 samples, stride 15; the notebook's exact loop excludes a window starting at `n-60`.
     - Binary threshold: 0.5, matching the notebook evaluation code. A positive prediction is a model classification, not independent physical confirmation of an ionospheric disturbance.
-    - Timestamp display is GPS time. The receiver's 10-bit GPS week is resolved using the known project period (2015–2016); if it cannot be resolved uniquely, processing stops.
+    - S4 proxy: from 1 Hz C/N0, centred 60 s window, no noise correction. Treat it as an indicator, not a calibrated S4.
+    - Evaluated state: maximum level across the listed criteria, using the sidebar thresholds. Defaults are placeholders, not validated values.
     """)

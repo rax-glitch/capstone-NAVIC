@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import re
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -375,3 +376,98 @@ def evaluate_state(summary: dict, epochs: pd.DataFrame, thresholds: dict | None 
     top = max([lv for lv in levels if lv is not None], default=0)
     spikes = int((epochs["scaled_delta_sTEC"].abs() >= spike_sigma).sum())
     return {"level": top, "state": STATE_NAMES[top], "criteria": table, "spike_epochs": spikes, "spike_sigma": spike_sigma}
+
+
+# ----------------------------------------------------------------------------
+# Zip of hourly folders: <zip>/<any folder name>/SATB_L5.csv + SATB_S.csv
+# ----------------------------------------------------------------------------
+MAX_HOURS = 24
+MAX_MEMBER_BYTES = 60 * 1024 * 1024
+MAX_TOTAL_BYTES = 800 * 1024 * 1024
+_SATB = re.compile(r"^SATB_(L5|S)\.csv$", re.IGNORECASE)
+
+
+def _natural_key(text: str):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
+
+
+def find_hour_pairs(zf: zipfile.ZipFile) -> dict[str, dict[str, str]]:
+    """Group SATB_L5/SATB_S members by their parent folder. Every other file in the zip is ignored."""
+    groups: dict[str, dict[str, str]] = {}
+    total = 0
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        parts = info.filename.replace("\\", "/").split("/")
+        if "__MACOSX" in parts or parts[-1].startswith("."):
+            continue
+        m = _SATB.match(parts[-1])
+        if not m:
+            continue
+        if info.file_size > MAX_MEMBER_BYTES:
+            raise ValueError(f"{info.filename} is larger than {MAX_MEMBER_BYTES // 2**20} MB uncompressed.")
+        total += info.file_size
+        folder = "/".join(parts[:-1]) or "(zip root)"
+        groups.setdefault(folder, {})["l5" if m.group(1).upper() == "L5" else "s"] = info.filename
+    if total > MAX_TOTAL_BYTES:
+        raise ValueError(f"The SATB files total {total // 2**20} MB uncompressed; the limit is {MAX_TOTAL_BYTES // 2**20} MB.")
+    return groups
+
+
+def list_zip_hours(data: bytes) -> list[str]:
+    """Folder names that contain at least one SATB file, in natural order."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            return sorted(find_hour_pairs(zf), key=_natural_key)
+    except zipfile.BadZipFile as exc:
+        raise ValueError("This file is not a valid zip archive.") from exc
+
+
+def process_zip(data: bytes, model: nn.Module, channel: int = DEFAULT_CHANNEL,
+                era_start: int = 2015, era_end: int = 2016, progress=None) -> tuple[dict, list[dict]]:
+    """Process every hour folder in the zip. A bad hour is skipped with a reason; the others still run.
+
+    Hours are identified by week + TOWC inside the files, never by folder name.
+    Returns (results keyed by hour/slot, skipped list of {folder, reason, start?, end?}).
+    """
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as exc:
+        raise ValueError("This file is not a valid zip archive.") from exc
+    results: dict = {}
+    skipped: list[dict] = []
+    with zf:
+        groups = find_hour_pairs(zf)
+        if not groups:
+            raise ValueError("No SATB_L5.csv / SATB_S.csv files were found in the zip.")
+        if len(groups) > MAX_HOURS:
+            raise ValueError(f"The zip has {len(groups)} hour folders; the maximum is {MAX_HOURS} per upload.")
+        folders = sorted(groups, key=_natural_key)
+        seen: dict[str, str] = {}
+        for i, folder in enumerate(folders):
+            if progress:
+                progress(i, len(folders), folder)
+            g, info = groups[folder], {"folder": folder}
+            try:
+                if "l5" not in g or "s" not in g:
+                    raise ValueError("missing " + ("SATB_S.csv" if "l5" in g else "SATB_L5.csv"))
+                l5 = read_csv_upload(zf.read(g["l5"]), channel)
+                s = read_csv_upload(zf.read(g["s"]), channel)
+                meta = timestamp_summary(l5, s, era_start, era_end)
+                info.update(start=meta["start_irnsst"], end=meta["end_irnsst"])
+                if meta["missing_epochs"]:
+                    raise ValueError(f"{meta['missing_epochs']} missing epochs inside the TOWC span; no inference across gaps")
+                key = f"{meta['irnss_week']}:{meta['tow_start']}:{meta['tow_end']}:slot{channel}"
+                if key in seen:
+                    raise ValueError(f"same hour and slot as folder '{seen[key]}'")
+                prn = channel_prn_report(l5, s, channel)
+                results[key] = {
+                    "meta": meta, "channel": channel, "prn": prn["prn"], "folder": folder,
+                    "l5_name": g["l5"], "s_name": g["s"], **analyse_hour(l5, s, model, channel),
+                }
+                seen[key] = folder
+            except Exception as exc:  # one bad hour must not stop the rest
+                skipped.append({**info, "reason": str(exc)})
+        if progress:
+            progress(len(folders), len(folders), "")
+    return results, skipped

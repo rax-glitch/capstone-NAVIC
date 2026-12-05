@@ -44,9 +44,10 @@ def _finish(fig, n_rows, scale_label, height_per_row):
     return fig
 
 
-def stacked_figure(epochs, meta, rows, intervals=None, shift_s=0, scale_label="IRNSST", height_per_row=185):
+def stacked_figure(epochs, meta, rows, intervals=None, shift_s=0, scale_label="IRNSST", height_per_row=185,
+                   x_intervals=None, grey_spans=None, rangeslider=False):
     """Shared-x stack. Row keys: title, series [(col, label, color)], optional hlines, step, markers, yrange,
-    and optional data/x_col when the row lives on a different time base (e.g. model windows).
+    and optional data/x_col (or a ready-made x) when the row lives on a different time base (e.g. model windows).
 
     Rows whose columns are all missing are skipped. Returns None if nothing can be drawn.
     """
@@ -60,7 +61,7 @@ def stacked_figure(epochs, meta, rows, intervals=None, shift_s=0, scale_label="I
     seen: set[str] = set()
     for i, r in enumerate(rows, start=1):
         df = src(r)
-        x = towc_to_time(df[r.get("x_col", "TOWC")], meta, shift_s)
+        x = pd.DatetimeIndex(r["x"]) if "x" in r else towc_to_time(df[r.get("x_col", "TOWC")], meta, shift_s)
         for col, label, color in r["series"]:
             if col not in df or not df[col].notna().any():
                 continue
@@ -85,7 +86,13 @@ def stacked_figure(epochs, meta, rows, intervals=None, shift_s=0, scale_label="I
             fig.update_yaxes(range=r["yrange"], row=i, col=1)
     if intervals:
         _shade(fig, intervals, meta, shift_s)
-    return _finish(fig, len(rows), scale_label, height_per_row)
+    for spans, color, opacity in ((x_intervals, C_ALERT, 0.13), (grey_spans, "#808080", 0.28)):
+        for x0, x1 in spans or []:
+            fig.add_vrect(x0=x0, x1=x1, fillcolor=color, opacity=opacity, line_width=0, layer="below", row="all", col=1)
+    _finish(fig, len(rows), scale_label, height_per_row)
+    if rangeslider:
+        fig.update_xaxes(rangeslider=dict(visible=True, thickness=0.05), row=len(rows), col=1)
+    return fig
 
 
 def tec_figure(epochs, pred, meta, k_sigma, shift_s=0, scale_label="IRNSST"):
@@ -133,3 +140,53 @@ def ranging_figure(epochs, meta, intervals, shift_s=0, scale_label="IRNSST"):
         {"title": "Pseudorange − first (m)", "series": [("pr_rel_l5", "L5", C_L5), ("pr_rel_s", "S", C_S)]},
         {"title": "Delta range − first (m)", "series": [("dr_rel_l5", "L5", C_L5), ("dr_rel_s", "S", C_S)]},
     ])
+
+
+DAY_BIN_S = 10
+
+
+def _bin_hour(ep: pd.DataFrame, n: int = DAY_BIN_S) -> pd.DataFrame:
+    """Downsample 1 Hz epochs to n-second bins for the day view (mean; max for S4 so peaks survive)."""
+    agg = {"TOWC": "first"}
+    for col, how in (("sTEC", "mean"), ("sTEC_background", "mean"), ("cn0_l5", "mean"), ("cn0_s", "mean"),
+                     ("s4_l5", "max"), ("s4_s", "max")):
+        if col in ep:
+            agg[col] = how
+    return ep.groupby(np.arange(len(ep)) // n).agg(agg)
+
+
+def day_figure(results: dict, shift_fn, scale_label="IRNSST", s4_levels=(0.3, 0.6), skipped_spans=()):
+    """All processed hours on one real-time axis. Missing hours stay as gaps (lines break; skipped hours are grey)."""
+    hours = sorted(results.values(), key=lambda r: r["meta"]["start_irnsst"])
+    ep_parts, win_parts, red = [], [], []
+    prev_end = None
+    for r in hours:
+        meta, sh = r["meta"], shift_fn(r["meta"])
+        t0 = towc_to_time([meta["tow_start"]], meta, sh)[0]
+        t1 = towc_to_time([meta["tow_end"]], meta, sh)[0]
+        if prev_end is not None and (t0 - prev_end) > pd.Timedelta(seconds=2 * DAY_BIN_S):
+            ep_parts.append(pd.DataFrame({"time": [prev_end + pd.Timedelta(seconds=DAY_BIN_S)]}))
+            win_parts.append(pd.DataFrame({"time": [prev_end + pd.Timedelta(seconds=DAY_BIN_S)]}))
+        b = _bin_hour(r["epochs"])
+        b["time"] = towc_to_time(b["TOWC"], meta, sh)
+        ep_parts.append(b)
+        w = r["predictions"][["start_towc", "probability"]].copy()
+        w["time"] = towc_to_time(w["start_towc"], meta, sh)
+        win_parts.append(w)
+        for s_, e_ in merge_positive_windows(r["predictions"]):
+            red.append(tuple(towc_to_time([s_, e_], meta, sh).to_pydatetime()))
+        prev_end = t1
+    day, win = pd.concat(ep_parts, ignore_index=True), pd.concat(win_parts, ignore_index=True)
+    rows = [
+        {"title": "sTEC (TECU)", "data": day, "x": day["time"],
+         "series": [("sTEC", "sTEC (cleaned)", C_L5), ("sTEC_background", "900 s background", C_NEUTRAL)]},
+        {"title": "P(anomaly)", "data": win, "x": win["time"], "step": True, "yrange": [-0.02, 1.02],
+         "series": [("probability", "model probability", C_S)], "hlines": [(0.5, "threshold 0.5")]},
+        {"title": "S4 proxy (1 Hz)", "data": day, "x": day["time"],
+         "series": [("s4_l5", "L5", C_L5), ("s4_s", "S", C_S)],
+         "hlines": [(s4_levels[0], f"{s4_levels[0]:g}"), (s4_levels[1], f"{s4_levels[1]:g}")]},
+        {"title": "C/N0 (dB-Hz)", "data": day, "x": day["time"],
+         "series": [("cn0_l5", "L5", C_L5), ("cn0_s", "S", C_S)]},
+    ]
+    return stacked_figure(pd.DataFrame(), None, rows, scale_label=scale_label, height_per_row=190,
+                          x_intervals=red, grey_spans=list(skipped_spans), rangeslider=True)

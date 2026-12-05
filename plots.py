@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+C_L5, C_S, C_NEUTRAL, C_ALERT = "#4da3ff", "#ff9f43", "#9aa4b2", "#ef5350"
+
+
+def towc_to_time(towc, meta: dict, shift_s: int = 0) -> pd.DatetimeIndex:
+    """TOWC -> datetime on the chosen display scale (IRNSST + shift_s)."""
+    delta = np.asarray(towc, dtype=np.int64) - meta["tow_start"] + shift_s
+    return pd.Timestamp(meta["start_irnsst"]) + pd.to_timedelta(delta, unit="s")
+
+
+def merge_positive_windows(pred: pd.DataFrame) -> list[list[int]]:
+    """Merge overlapping/adjacent model-positive windows into [start_towc, end_towc] intervals."""
+    pos = pred.loc[pred["prediction"] == 1, ["start_towc", "end_towc"]].sort_values("start_towc")
+    merged: list[list[int]] = []
+    for s, e in pos.itertuples(index=False):
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], int(e))
+        else:
+            merged.append([int(s), int(e)])
+    return merged
+
+
+def _shade(fig, intervals, meta, shift_s):
+    for s, e in intervals:
+        x0, x1 = towc_to_time([s, e], meta, shift_s).to_pydatetime()
+        fig.add_vrect(x0=x0, x1=x1, fillcolor=C_ALERT, opacity=0.13, line_width=0, layer="below", row="all", col=1)
+
+
+def _finish(fig, n_rows, scale_label, height_per_row):
+    fig.update_xaxes(tickformat="%H:%M:%S", showgrid=True, gridcolor="rgba(128,128,128,0.15)")
+    fig.update_yaxes(showgrid=True, gridcolor="rgba(128,128,128,0.15)", zeroline=False)
+    fig.update_xaxes(title_text=f"Time ({scale_label})", row=n_rows, col=1)
+    fig.update_layout(
+        height=max(280, height_per_row * n_rows + 90), hovermode="x unified",
+        margin=dict(l=70, r=20, t=40, b=50),
+        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="left", x=0),
+    )
+    return fig
+
+
+def stacked_figure(epochs, meta, rows, intervals=None, shift_s=0, scale_label="IRNSST", height_per_row=185):
+    """Shared-x stack. Row keys: title, series [(col, label, color)], optional hlines, step, markers, yrange,
+    and optional data/x_col when the row lives on a different time base (e.g. model windows).
+
+    Rows whose columns are all missing are skipped. Returns None if nothing can be drawn.
+    """
+    def src(r):
+        return r.get("data", epochs)
+
+    rows = [r for r in rows if any(c in src(r) and src(r)[c].notna().any() for c, _, _ in r["series"])]
+    if not rows:
+        return None
+    fig = make_subplots(rows=len(rows), cols=1, shared_xaxes=True, vertical_spacing=min(0.04, 0.5 / len(rows)))
+    seen: set[str] = set()
+    for i, r in enumerate(rows, start=1):
+        df = src(r)
+        x = towc_to_time(df[r.get("x_col", "TOWC")], meta, shift_s)
+        for col, label, color in r["series"]:
+            if col not in df or not df[col].notna().any():
+                continue
+            fig.add_trace(go.Scatter(
+                x=x, y=df[col], name=label, mode="lines", legendgroup=label, showlegend=label not in seen,
+                line=dict(color=color, width=1.3, shape="hv" if r.get("step") else "linear"),
+            ), row=i, col=1)
+            seen.add(label)
+        for mask_col, y_col, label, color in r.get("markers", []):
+            if mask_col in df and y_col in df and df[mask_col].any():
+                m = df[mask_col].to_numpy(dtype=bool)
+                fig.add_trace(go.Scatter(
+                    x=x[m], y=df.loc[m, y_col], mode="markers", name=label, legendgroup=label,
+                    showlegend=label not in seen, marker=dict(color=color, size=6, symbol="x"),
+                ), row=i, col=1)
+                seen.add(label)
+        for y, text in r.get("hlines", []):
+            fig.add_hline(y=y, line_dash="dash", line_width=1, line_color=C_NEUTRAL,
+                          annotation_text=text, annotation_position="top left", row=i, col=1)
+        fig.update_yaxes(title_text=r["title"], row=i, col=1)
+        if "yrange" in r:
+            fig.update_yaxes(range=r["yrange"], row=i, col=1)
+    if intervals:
+        _shade(fig, intervals, meta, shift_s)
+    return _finish(fig, len(rows), scale_label, height_per_row)
+
+
+def tec_figure(epochs, pred, meta, k_sigma, shift_s=0, scale_label="IRNSST"):
+    """sTEC + background + spikes, scaled deviation, model probability and logit; positive windows shaded."""
+    ep = epochs.assign(spike=epochs["scaled_delta_sTEC"].abs() >= k_sigma)
+    return stacked_figure(
+        ep, meta, intervals=merge_positive_windows(pred), shift_s=shift_s, scale_label=scale_label, height_per_row=195,
+        rows=[
+            {"title": "sTEC (TECU)", "series": [("sTEC", "sTEC (cleaned)", C_L5), ("sTEC_background", "900 s background", C_NEUTRAL)],
+             "markers": [("spike", "sTEC", f"|z| ≥ {k_sigma:g}σ", C_ALERT)]},
+            {"title": "ΔsTEC / σ", "series": [("scaled_delta_sTEC", "scaled ΔsTEC", C_L5)],
+             "hlines": [(k_sigma, f"+{k_sigma:g}σ"), (-k_sigma, f"−{k_sigma:g}σ")]},
+            {"title": "P(anomaly)", "data": pred, "x_col": "start_towc", "step": True, "yrange": [-0.02, 1.02],
+             "series": [("probability", "model probability", C_S)], "hlines": [(0.5, "threshold 0.5")]},
+            {"title": "Model logit", "data": pred, "x_col": "start_towc", "step": True,
+             "series": [("logit", "model logit", C_S)], "hlines": [(0, "logit 0 = p 0.5")]},
+        ],
+    )
+
+
+def signal_figure(epochs, meta, intervals, s4_levels=(0.3, 0.6), shift_s=0, scale_label="IRNSST"):
+    return stacked_figure(epochs, meta, intervals=intervals, shift_s=shift_s, scale_label=scale_label, rows=[
+        {"title": "C/N0 (dB-Hz)", "series": [("cn0_l5", "L5", C_L5), ("cn0_s", "S", C_S)]},
+        {"title": "S4 proxy (1 Hz)", "series": [("s4_l5", "L5", C_L5), ("s4_s", "S", C_S)],
+         "hlines": [(s4_levels[0], f"{s4_levels[0]:g}"), (s4_levels[1], f"{s4_levels[1]:g}")]},
+    ])
+
+
+def geometry_figure(epochs, meta, intervals, shift_s=0, scale_label="IRNSST"):
+    return stacked_figure(epochs, meta, intervals=intervals, shift_s=shift_s, scale_label=scale_label, rows=[
+        {"title": "Elevation (°)", "series": [("el", "elevation", C_NEUTRAL)]},
+        {"title": "Azimuth (°)", "series": [("az", "azimuth", C_NEUTRAL)]},
+        {"title": "Doppler (Hz)", "series": [("doppler_l5", "L5", C_L5), ("doppler_s", "S", C_S)]},
+        {"title": "Lock time (s)", "series": [("lock_l5", "L5", C_L5), ("lock_s", "S", C_S)], "hlines": [(30, "30 s lock mask")]},
+        {"title": "Reject code", "series": [("reject_l5", "L5", C_L5), ("reject_s", "S", C_S)], "step": True},
+        {"title": "Tracking status", "series": [("track_l5", "L5", C_L5), ("track_s", "S", C_S)], "step": True},
+    ])
+
+
+def ranging_figure(epochs, meta, intervals, shift_s=0, scale_label="IRNSST"):
+    ep = epochs.assign(slip_marker=epochs["slip"])
+    return stacked_figure(ep, meta, intervals=intervals, shift_s=shift_s, scale_label=scale_label, rows=[
+        {"title": "PR L5 − S (m)", "series": [("pr_diff_raw", "raw", C_NEUTRAL), ("pr_diff_clean", "cleaned", C_L5)],
+         "markers": [("slip_marker", "pr_diff_raw", "jump > 50 m", C_ALERT)]},
+        {"title": "Pseudorange − first (m)", "series": [("pr_rel_l5", "L5", C_L5), ("pr_rel_s", "S", C_S)]},
+        {"title": "Delta range − first (m)", "series": [("dr_rel_l5", "L5", C_L5), ("dr_rel_s", "S", C_S)]},
+    ])

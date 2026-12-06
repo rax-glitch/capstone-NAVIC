@@ -22,7 +22,7 @@ CSS = f"""
 /* keep Streamlit's icon font: icons are text ligatures and break if Inter is forced onto them */
 span[data-testid="stIconMaterial"], [class*="material-symbols"], .material-icons, .material-symbols-rounded {{
   font-family: 'Material Symbols Rounded', 'Material Icons' !important; }}
-.block-container {{ padding-top: 2.2rem; max-width: 1400px; }}
+.block-container {{ padding-top: 4.6rem; max-width: 1400px; }}
 footer, #MainMenu {{ visibility: hidden; }}
 
 h1, h2, h3 {{ color: {TEXT}; letter-spacing: -0.02em; font-weight: 650; }}

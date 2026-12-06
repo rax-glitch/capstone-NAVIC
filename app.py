@@ -8,13 +8,16 @@ from navic_pipeline import (
     analyse_hour, channel_prn_report, display_shift_seconds, evaluate_state, irnsst_minus_utc,
     list_zip_hours, load_model, process_zip, read_csv_upload, timestamp_summary,
 )
+from style import inject_css, page_header, sidebar_brand, sidebar_note
 from plots import day_figure, geometry_figure, merge_positive_windows, ranging_figure, signal_figure, tec_figure
 
 st.set_page_config(page_title="IRNSS Ionospheric Effects Workbench", page_icon="🛰️", layout="wide")
-st.title("🛰️ IRNSS Ionospheric Effects Research Workbench")
-st.caption(
-    "Detection and Analysis of Ionospheric Effects on IRNSS Satellite Performance · "
-    "hourly L5 + S CSV pair · IRNSS System Time (IRNSST) · Gated DeltaNet sTEC anomaly detection"
+inject_css()
+page_header(
+    "Anomaly detection",
+    "From satellite signals to actionable insights. Analyze, detect, and compare.",
+    "Ionospheric intelligence",
+    "Detection and Analysis of Ionospheric Effects on IRNSS Satellite Performance · IRNSS System Time (IRNSST) · Gated DeltaNet",
 )
 
 
@@ -32,6 +35,7 @@ if "skipped" not in st.session_state:
 # Sidebar settings
 # ----------------------------------------------------------------------------
 with st.sidebar:
+    sidebar_brand()
     st.header("Analysis settings")
     channel = int(st.number_input(
         "Receiver channel slot", min_value=1, max_value=N_CHANNELS, value=DEFAULT_CHANNEL, step=1,
@@ -55,117 +59,120 @@ with st.sidebar:
         era_start, era_end = st.slider("Observation years", 2013, 2035, (2015, 2016),
                                        help="The receiver reports a 10-bit week. The years pick the unique matching week.")
 
+with st.sidebar:
+    sidebar_note()
+
 thresholds = {"ml_fraction": (ml_lo, ml_hi), "dstec_tecu": (te_lo, te_hi), "s4": (s4_lo, s4_hi)}
 
 # ----------------------------------------------------------------------------
 # 1. Upload
 # ----------------------------------------------------------------------------
-st.info("Upload a zip of hourly folders (each with SATB_L5.csv and SATB_S.csv), or a single hourly pair. "
-        "The date and hour come from the IRNSS week and TOWC inside the files, not from file or folder names.")
-mode = st.radio("Upload mode", ["Zip of hourly folders", "Single hour pair"], horizontal=True)
+with st.container(border=True):
+    st.info("Upload a zip of hourly folders (each with SATB_L5.csv and SATB_S.csv), or a single hourly pair. "
+            "The date and hour come from the IRNSS week and TOWC inside the files, not from file or folder names.")
+    mode = st.radio("Upload mode", ["Zip of hourly folders", "Single hour pair"], horizontal=True)
 
-if mode == "Zip of hourly folders":
-    st.subheader("1. Upload a zip (1 to %d hours)" % MAX_HOURS)
-    st.caption("Layout: zip → one folder per hour → SATB_L5.csv and SATB_S.csv. Folder names can be anything; other files are ignored.")
-    zip_file = st.file_uploader("Zip file", type=["zip"], key="zip_upload")
-    if zip_file:
-        try:
-            data = zip_file.getvalue()
-            folders = list_zip_hours(data)
-            if not folders:
-                raise ValueError("No SATB_L5.csv / SATB_S.csv files were found in the zip.")
-            if len(folders) > MAX_HOURS:
-                raise ValueError(f"The zip has {len(folders)} hour folders; the maximum is {MAX_HOURS} per upload.")
-            st.success(f"Found {len(folders)} hour folder(s) with SATB files.")
-            if st.button(f"Process {len(folders)} hour(s) with Gated DeltaNet", type="primary"):
-                bar = st.progress(0.0, text="Starting...")
+    if mode == "Zip of hourly folders":
+        st.subheader("Start a new analysis · zip of 1 to %d hours" % MAX_HOURS)
+        st.caption("Layout: zip → one folder per hour → SATB_L5.csv and SATB_S.csv. Folder names can be anything; other files are ignored.")
+        zip_file = st.file_uploader("Zip file", type=["zip"], key="zip_upload")
+        if zip_file:
+            try:
+                data = zip_file.getvalue()
+                folders = list_zip_hours(data)
+                if not folders:
+                    raise ValueError("No SATB_L5.csv / SATB_S.csv files were found in the zip.")
+                if len(folders) > MAX_HOURS:
+                    raise ValueError(f"The zip has {len(folders)} hour folders; the maximum is {MAX_HOURS} per upload.")
+                st.success(f"Found {len(folders)} hour folder(s) with SATB files.")
+                if st.button(f"Process {len(folders)} hour(s) with Gated DeltaNet", type="primary"):
+                    bar = st.progress(0.0, text="Starting...")
 
-                def on_progress(i, n, folder):
-                    bar.progress(min(i / n, 1.0), text=f"Processing folder '{folder}' ({i + 1}/{n})" if folder else "Done")
+                    def on_progress(i, n, folder):
+                        bar.progress(min(i / n, 1.0), text=f"Processing folder '{folder}' ({i + 1}/{n})" if folder else "Done")
 
-                new, skipped = process_zip(data, get_model(), channel, era_start, era_end, on_progress)
-                replaced = sum(k in st.session_state.hour_results for k in new)
-                st.session_state.hour_results.update(new)
-                st.session_state.skipped = skipped
-                st.success(f"Processed {len(new)} hour(s)" + (f", replacing {replaced} existing." if replaced else ".")
-                           + (f" Skipped {len(skipped)}; see below." if skipped else ""))
-        except Exception as exc:
-            st.error(f"Zip processing failed: {exc}")
-else:
-    st.subheader("1. Upload one hourly pair")
-    left, right = st.columns(2)
-    with left:
-        l5_file = st.file_uploader("SATB_L5 CSV", type=["csv"], key="l5_upload", help="L5 file for one observation hour.")
-    with right:
-        s_file = st.file_uploader("SATB_S CSV", type=["csv"], key="s_upload", help="Matching S-band file for the same hour.")
+                    new, skipped = process_zip(data, get_model(), channel, era_start, era_end, on_progress)
+                    replaced = sum(k in st.session_state.hour_results for k in new)
+                    st.session_state.hour_results.update(new)
+                    st.session_state.skipped = skipped
+                    st.success(f"Processed {len(new)} hour(s)" + (f", replacing {replaced} existing." if replaced else ".")
+                               + (f" Skipped {len(skipped)}; see below." if skipped else ""))
+            except Exception as exc:
+                st.error(f"Zip processing failed: {exc}")
+    else:
+        st.subheader("Start a new analysis · single hour pair")
+        left, right = st.columns(2)
+        with left:
+            l5_file = st.file_uploader("SATB_L5 CSV", type=["csv"], key="l5_upload", help="L5 file for one observation hour.")
+        with right:
+            s_file = st.file_uploader("SATB_S CSV", type=["csv"], key="s_upload", help="Matching S-band file for the same hour.")
 
-    if l5_file and s_file:
-        try:
-            if "SATB_S" in l5_file.name.upper() or "SATB_L5" in s_file.name.upper():
-                raise ValueError("The files appear to be in the wrong upload slots. Put SATB_L5 in the L5 slot and SATB_S in the S slot.")
-            l5_df = read_csv_upload(l5_file, channel)
-            s_df = read_csv_upload(s_file, channel)
-            meta = timestamp_summary(l5_df, s_df, era_start, era_end)
-            start, end = meta["start_irnsst"], meta["end_irnsst"]
+        if l5_file and s_file:
+            try:
+                if "SATB_S" in l5_file.name.upper() or "SATB_L5" in s_file.name.upper():
+                    raise ValueError("The files appear to be in the wrong upload slots. Put SATB_L5 in the L5 slot and SATB_S in the S slot.")
+                l5_df = read_csv_upload(l5_file, channel)
+                s_df = read_csv_upload(s_file, channel)
+                meta = timestamp_summary(l5_df, s_df, era_start, era_end)
+                start, end = meta["start_irnsst"], meta["end_irnsst"]
 
-            st.subheader("2. Detected observation time")
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("IRNSST date", start.strftime("%d %b %Y"))
-            m2.metric("Start (IRNSST)", start.strftime("%H:%M:%S"))
-            m3.metric("End (IRNSST)", end.strftime("%H:%M:%S"))
-            m4.metric("Rows", f"{meta['rows']:,}")
-            ist_start = meta["start_utc"] + pd.Timedelta(hours=5, minutes=30)
-            st.caption(
-                f"IRNSS week {meta['irnss_week']} (receiver field {meta['week_raw']}; GPS-count equivalent {meta['gps_week']}) · "
-                f"TOWC {meta['tow_start']}–{meta['tow_end']} · hour of day {meta['hour_of_day']:02d} · "
-                f"start in UTC {meta['start_utc']:%Y-%m-%d %H:%M:%S} (IRNSST − {meta['irnsst_minus_utc_s']} s) · "
-                f"IST {ist_start:%Y-%m-%d %H:%M:%S}"
-            )
-            if meta["missing_epochs"]:
-                raise ValueError(f"{meta['missing_epochs']} missing epochs inside this file's TOWC span. The app will not interpolate across missing timestamps or silently remove rows.")
-            if meta["rows"] != meta["tow_end"] - meta["tow_start"] + 1:
-                raise ValueError("This is a partial or discontinuous hour. No inference is run across missing epochs.")
-            st.success("L5/S pairing validated: TOWC sequences match exactly, are strictly increasing, and contain no duplicate timestamps.")
+                st.subheader("Detected observation time")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("IRNSST date", start.strftime("%d %b %Y"))
+                m2.metric("Start (IRNSST)", start.strftime("%H:%M:%S"))
+                m3.metric("End (IRNSST)", end.strftime("%H:%M:%S"))
+                m4.metric("Rows", f"{meta['rows']:,}")
+                ist_start = meta["start_utc"] + pd.Timedelta(hours=5, minutes=30)
+                st.caption(
+                    f"IRNSS week {meta['irnss_week']} (receiver field {meta['week_raw']}; GPS-count equivalent {meta['gps_week']}) · "
+                    f"TOWC {meta['tow_start']}–{meta['tow_end']} · hour of day {meta['hour_of_day']:02d} · "
+                    f"start in UTC {meta['start_utc']:%Y-%m-%d %H:%M:%S} (IRNSST − {meta['irnsst_minus_utc_s']} s) · "
+                    f"IST {ist_start:%Y-%m-%d %H:%M:%S}"
+                )
+                if meta["missing_epochs"]:
+                    raise ValueError(f"{meta['missing_epochs']} missing epochs inside this file's TOWC span. The app will not interpolate across missing timestamps or silently remove rows.")
+                if meta["rows"] != meta["tow_end"] - meta["tow_start"] + 1:
+                    raise ValueError("This is a partial or discontinuous hour. No inference is run across missing epochs.")
+                st.success("L5/S pairing validated: TOWC sequences match exactly, are strictly increasing, and contain no duplicate timestamps.")
 
-            prn = channel_prn_report(l5_df, s_df, channel)
-            if not prn["single_prn"]:
-                st.warning(f"Channel slot {channel} does not carry a single PRN across both files (L5: {prn['l5']}, S: {prn['s']}). "
-                           "The hour mixes satellites or the PRN column is missing; do not interpret the result as one satellite.")
-            elif prn["prn"] != TARGET_PRN:
-                st.warning(f"Channel slot {channel} carries PRN {prn['prn']}, but the model was trained on PRN {TARGET_PRN}.")
-            else:
-                st.caption(f"Channel slot {channel} carries PRN {prn['prn']} in both files.")
+                prn = channel_prn_report(l5_df, s_df, channel)
+                if not prn["single_prn"]:
+                    st.warning(f"Channel slot {channel} does not carry a single PRN across both files (L5: {prn['l5']}, S: {prn['s']}). "
+                               "The hour mixes satellites or the PRN column is missing; do not interpret the result as one satellite.")
+                elif prn["prn"] != TARGET_PRN:
+                    st.warning(f"Channel slot {channel} carries PRN {prn['prn']}, but the model was trained on PRN {TARGET_PRN}.")
+                else:
+                    st.caption(f"Channel slot {channel} carries PRN {prn['prn']} in both files.")
 
-            st.write(f"**Lock-time check (channel slot {channel}):**")
-            lock_l5 = int((l5_df[f"Lock Time-{channel} (s)"] >= 30).sum())
-            lock_s = int((s_df[f"Lock Time-{channel} (s)"] >= 30).sum())
-            c1, c2 = st.columns(2)
-            c1.metric("L5 epochs with lock ≥ 30 s", f"{lock_l5:,} / {len(l5_df):,}")
-            c2.metric("S epochs with lock ≥ 30 s", f"{lock_s:,} / {len(s_df):,}")
+                st.write(f"**Lock-time check (channel slot {channel}):**")
+                lock_l5 = int((l5_df[f"Lock Time-{channel} (s)"] >= 30).sum())
+                lock_s = int((s_df[f"Lock Time-{channel} (s)"] >= 30).sum())
+                c1, c2 = st.columns(2)
+                c1.metric("L5 epochs with lock ≥ 30 s", f"{lock_l5:,} / {len(l5_df):,}")
+                c2.metric("S epochs with lock ≥ 30 s", f"{lock_s:,} / {len(s_df):,}")
 
-            pair_key = f"{meta['irnss_week']}:{meta['tow_start']}:{meta['tow_end']}:slot{channel}"
-            if pair_key in st.session_state.hour_results:
-                st.warning("An upload for this IRNSST interval and channel slot already exists. Choose whether to replace it.")
-                replace = st.checkbox("Replace the existing result for this hour", key=f"replace_{pair_key}")
-            else:
-                replace = True
-            if st.button("Run Gated DeltaNet inference and add this hour", type="primary", disabled=not replace):
-                with st.spinner("Loading trained weights and processing this hour..."):
-                    result = analyse_hour(l5_df, s_df, get_model(), channel)
-                    st.session_state.hour_results[pair_key] = {
-                        "meta": meta, "channel": channel, "prn": prn["prn"],
-                        "l5_name": l5_file.name, "s_name": s_file.name, **result,
-                    }
-                st.success(f"Inference complete: {result['summary']['windows']} windows processed.")
-        except Exception as exc:
-            st.error(f"Upload validation failed: {exc}")
-
+                pair_key = f"{meta['irnss_week']}:{meta['tow_start']}:{meta['tow_end']}:slot{channel}"
+                if pair_key in st.session_state.hour_results:
+                    st.warning("An upload for this IRNSST interval and channel slot already exists. Choose whether to replace it.")
+                    replace = st.checkbox("Replace the existing result for this hour", key=f"replace_{pair_key}")
+                else:
+                    replace = True
+                if st.button("Run Gated DeltaNet inference and add this hour", type="primary", disabled=not replace):
+                    with st.spinner("Loading trained weights and processing this hour..."):
+                        result = analyse_hour(l5_df, s_df, get_model(), channel)
+                        st.session_state.hour_results[pair_key] = {
+                            "meta": meta, "channel": channel, "prn": prn["prn"],
+                            "l5_name": l5_file.name, "s_name": s_file.name, **result,
+                        }
+                    st.success(f"Inference complete: {result['summary']['windows']} windows processed.")
+            except Exception as exc:
+                st.error(f"Upload validation failed: {exc}")
 
 # ----------------------------------------------------------------------------
 # 3. Processed hours
 # ----------------------------------------------------------------------------
 st.divider()
-st.subheader("3. Uploaded and processed hours")
+st.subheader("Processed hours")
 results = dict(sorted(st.session_state.hour_results.items(), key=lambda kv: kv[1]["meta"]["start_irnsst"]))
 if st.session_state.skipped:
     st.warning(f"{len(st.session_state.skipped)} hour folder(s) were skipped. The other hours were processed normally.")
@@ -193,7 +200,7 @@ else:
     # ------------------------------------------------------------------------
     # 4. Day overview (all processed hours on one real-time axis)
     # ------------------------------------------------------------------------
-    st.subheader("4. Day overview")
+    st.subheader("Day overview")
     counts = pd.Series([e["state"] for e in evals.values()]).value_counts()
     d1, d2, d3, d4 = st.columns(4)
     d1.metric("Hours processed", len(results))
@@ -223,7 +230,7 @@ else:
     # ------------------------------------------------------------------------
     # 4. Evaluated state and diagnostics
     # ------------------------------------------------------------------------
-    st.subheader("5. Evaluated state for the selected hour")
+    st.subheader("Selected hour · evaluated state")
     banner = f"Evaluated state: {ev['state']}. Rule-based on the evidence below; thresholds are set in the sidebar."
     (st.success, st.warning, st.error)[ev["level"]](banner)
     st.dataframe(ev["criteria"], hide_index=True)

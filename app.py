@@ -60,6 +60,22 @@ with st.sidebar:
                                        help="The receiver reports a 10-bit week. The years pick the unique matching week.")
 
 with st.sidebar:
+    with st.expander("Scientific method and limitations"):
+        st.markdown("""
+        - Model: original notebook `StableGatedDeltaNet`, strict state-dictionary loading. Trained on PRN 2.
+        - Time: receiver week and TOWC are IRNSS System Time (week 0 = 22 Aug 1999). UTC = IRNSST − leap-second offset (16/17/18 s over 2015–2017).
+        - Frequencies: L5 1176.45 MHz and S-band 2492.028 MHz.
+        - Lock mask: both bands ≥ 30 s; cycle-slip rejection: absolute adjacent pseudorange-difference jump > 50 m (single epoch removed and interpolated).
+        - sTEC comes from the dual-frequency pseudorange difference. It is relative slant TEC: it includes satellite and receiver biases and code noise, and is not vertical TEC.
+        - Rolling background: 900 samples, `min_periods=60`, recalculated independently for each uploaded hour.
+        - Features: scaled detrended sTEC and its first difference.
+        - Windows: 60 samples, stride 15; the notebook's exact loop excludes a window starting at `n-60`.
+        - Binary threshold: 0.5, matching the notebook evaluation code. A positive prediction is a model classification, not independent physical confirmation of an ionospheric disturbance.
+        - S4 proxy: from 1 Hz C/N0, centred 60 s window, no noise correction. Treat it as an indicator, not a calibrated S4.
+        - Evaluated state: maximum level across the listed criteria, using the sidebar thresholds. Defaults are placeholders, not validated values.
+        """)
+
+with st.sidebar:
     sidebar_note()
 
 thresholds = {"ml_fraction": (ml_lo, ml_hi), "dstec_tecu": (te_lo, te_hi), "s4": (s4_lo, s4_hi)}
@@ -282,18 +298,3 @@ else:
         st.session_state.skipped = []
         st.rerun()
     st.caption("All uploaded file bytes and predictions are held only in Streamlit session memory. They are not written to a database or permanent upload folder. Session expiration, server restart, or Clear all session results removes the session-held results.")
-
-with st.expander("Scientific method and limitations"):
-    st.markdown("""
-    - Model: original notebook `StableGatedDeltaNet`, strict state-dictionary loading. Trained on PRN 2.
-    - Time: receiver week and TOWC are IRNSS System Time (week 0 = 22 Aug 1999). UTC = IRNSST − leap-second offset (16/17/18 s over 2015–2017).
-    - Frequencies: L5 1176.45 MHz and S-band 2492.028 MHz.
-    - Lock mask: both bands ≥ 30 s; cycle-slip rejection: absolute adjacent pseudorange-difference jump > 50 m (single epoch removed and interpolated).
-    - sTEC comes from the dual-frequency pseudorange difference. It is relative slant TEC: it includes satellite and receiver biases and code noise, and is not vertical TEC.
-    - Rolling background: 900 samples, `min_periods=60`, recalculated independently for each uploaded hour.
-    - Features: scaled detrended sTEC and its first difference.
-    - Windows: 60 samples, stride 15; the notebook's exact loop excludes a window starting at `n-60`.
-    - Binary threshold: 0.5, matching the notebook evaluation code. A positive prediction is a model classification, not independent physical confirmation of an ionospheric disturbance.
-    - S4 proxy: from 1 Hz C/N0, centred 60 s window, no noise correction. Treat it as an indicator, not a calibrated S4.
-    - Evaluated state: maximum level across the listed criteria, using the sidebar thresholds. Defaults are placeholders, not validated values.
-    """)

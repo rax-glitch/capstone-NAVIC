@@ -17,7 +17,11 @@ RADIUS = "16px"
 CSS = f"""
 <style>
 @import url('https://fonts.googleapis.com/css2?family={FONT.replace(' ', '+')}:wght@400;500;600;700&display=swap');
-html, body, [class*="st-"], .stApp {{ font-family: '{FONT}', system-ui, sans-serif; }}
+.stApp, .stApp :is(p, label, h1, h2, h3, h4, h5, h6, li, a, td, th, input, textarea, button, [data-testid="stMarkdownContainer"]) {{
+  font-family: '{FONT}', system-ui, sans-serif; }}
+/* keep Streamlit's icon font: icons are text ligatures and break if Inter is forced onto them */
+span[data-testid="stIconMaterial"], [class*="material-symbols"], .material-icons, .material-symbols-rounded {{
+  font-family: 'Material Symbols Rounded', 'Material Icons' !important; }}
 .block-container {{ padding-top: 2.2rem; max-width: 1400px; }}
 footer, #MainMenu {{ visibility: hidden; }}
 

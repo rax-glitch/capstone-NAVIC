@@ -5,7 +5,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-C_L5, C_S, C_NEUTRAL, C_ALERT = "#4da3ff", "#ff9f43", "#9aa4b2", "#ef5350"
+C_L5, C_S, C_NEUTRAL, C_ALERT = "#0F766E", "#6366F1", "#94A3B8", "#E5484D"
 
 
 def towc_to_time(towc, meta: dict, shift_s: int = 0) -> pd.DatetimeIndex:

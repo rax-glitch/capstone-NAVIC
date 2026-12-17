@@ -152,7 +152,7 @@ def ranging_figure(epochs, meta, intervals, shift_s=0, scale_label="IRNSST"):
         {"title": "PR L5 − S (m)", "series": [("pr_diff_raw", "raw", C_NEUTRAL), ("pr_diff_clean", "cleaned", C_L5)],
          "markers": [("slip_marker", "pr_diff_raw", "jump > 50 m", C_ALERT)]},
         {"title": "Pseudorange − first (m)", "series": [("pr_rel_l5", "L5", C_L5), ("pr_rel_s", "S", C_S)]},
-        {"title": "Delta range − first (m)", "series": [("dr_rel_l5", "L5", C_L5), ("dr_rel_s", "S", C_S)]},
+        {"title": "Receiver DR − first (m, definition unverified)", "series": [("dr_rel_l5", "L5", C_L5), ("dr_rel_s", "S", C_S)]},
     ])
 
 

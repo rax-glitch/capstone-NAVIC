@@ -475,3 +475,42 @@ def process_zip(data: bytes, model: nn.Module, channel: int = DEFAULT_CHANNEL,
         if progress:
             progress(len(folders), len(folders), "")
     return results, skipped
+
+
+# ----------------------------------------------------------------------------
+# Calibrating the state thresholds from hours the user knows were quiet
+# ----------------------------------------------------------------------------
+def hour_metrics(summary: dict, epochs: pd.DataFrame, min_run: int = 5) -> dict:
+    """The three quantities the state rule compares with thresholds, for one hour."""
+    s4_peaks = [float(epochs[c].max()) for c in ("s4_l5", "s4_s") if c in epochs and epochs[c].notna().any()]
+    return {
+        "ml_fraction": summary["anomaly_windows"] / max(summary["windows"], 1),
+        "dstec_tecu": float(epochs["delta_sTEC"].abs().rolling(max(int(min_run), 1)).min().max()),
+        "s4": max(s4_peaks) if s4_peaks else float("nan"),  # larger of the L5 and S hourly peaks
+    }
+
+
+def calibrate_thresholds(hours: list[dict], min_run: int = 5, p_disturbed: float = 95.0, p_severe: float = 99.0) -> dict:
+    """Thresholds from per-hour metrics of quiet hours: Disturbed = p_disturbed percentile, Severe = p_severe percentile.
+
+    `hours` are processed-hour results (each with 'summary' and 'epochs'). Returns thresholds in the same
+    shape as DEFAULT_STATE_THRESHOLDS plus the per-hour table used. Severe is always kept above Disturbed.
+    """
+    if not hours:
+        raise ValueError("Select at least one quiet hour.")
+    if not 0 < p_disturbed < p_severe <= 100:
+        raise ValueError("Percentiles must satisfy 0 < Disturbed < Severe <= 100.")
+    table = pd.DataFrame([hour_metrics(h["summary"], h["epochs"], min_run) for h in hours])
+    caps = {"ml_fraction": 1.0, "dstec_tecu": 100.0, "s4": 2.0}
+    out: dict[str, tuple[float, float]] = {}
+    for key, cap in caps.items():
+        vals = table[key].dropna()
+        if vals.empty:
+            continue
+        lo, hi = np.percentile(vals, [p_disturbed, p_severe])
+        lo = round(float(min(lo, cap)), 2)
+        hi = round(float(min(hi, cap)), 2)
+        if hi <= lo:  # all quiet hours alike: leave headroom so Severe stays above Disturbed
+            hi = round(min(lo * 1.25 if lo > 0 else lo + 0.05, cap), 2)
+        out[key] = (lo, hi)
+    return {"thresholds": out, "table": table, "n": len(table), "p": (p_disturbed, p_severe), "min_run": min_run}

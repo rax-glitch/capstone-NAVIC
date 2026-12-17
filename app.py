@@ -45,7 +45,8 @@ with st.sidebar:
         st.warning(f"The model was trained on PRN {TARGET_PRN}. Output for slot {channel} is not validated.")
     time_scale = st.radio("Time axis", ["IRNSST", "UTC", "IST"], horizontal=True,
                           help="IRNSST has no leap seconds. UTC = IRNSST minus the leap-second offset. IST = UTC + 5:30.")
-    spike_sigma = st.slider("TEC spike threshold (σ from background)", 2.0, 6.0, 3.0, 0.5)
+    spike_sigma = st.slider("TEC spike threshold (σ from background)", 2.0, 6.0, 2.5, 0.5,
+                             help="Display only: does not change the model. 2.5σ matches the training label rule.")
     with st.expander("State thresholds (Disturbed / Severe)"):
         st.caption("Placeholders. Calibrate against quiet-day statistics before quoting results.")
         d = DEFAULT_STATE_THRESHOLDS
@@ -55,6 +56,8 @@ with st.sidebar:
         te_hi = st.number_input("Peak |ΔsTEC| (TECU): Severe ≥", 0.0, 100.0, d["dstec_tecu"][1], 0.5)
         s4_lo = st.number_input("S4 proxy: Disturbed ≥", 0.0, 2.0, d["s4"][0], 0.05)
         s4_hi = st.number_input("S4 proxy: Severe ≥", 0.0, 2.0, d["s4"][1], 0.05)
+        min_run = int(st.number_input("ΔsTEC must hold for at least (s)", 1, 60, 5, 1,
+                                      help="A single-epoch spike cannot set the state; the deviation must last this many consecutive seconds."))
     with st.expander("Campaign years (week-rollover resolution)"):
         era_start, era_end = st.slider("Observation years", 2013, 2035, (2015, 2016),
                                        help="The receiver reports a 10-bit week. The years pick the unique matching week.")
@@ -72,7 +75,7 @@ with st.sidebar:
         - Windows: 60 samples, stride 15; the notebook's exact loop excludes a window starting at `n-60`.
         - Binary threshold: 0.5, matching the notebook evaluation code. A positive prediction is a model classification, not independent physical confirmation of an ionospheric disturbance.
         - S4 proxy: from 1 Hz C/N0, centred 60 s window, no noise correction. Treat it as an indicator, not a calibrated S4.
-        - Evaluated state: maximum level across the listed criteria, using the sidebar thresholds. Defaults are placeholders, not validated values.
+        - Evaluated state: maximum level across the listed criteria, using the sidebar thresholds. The ΔsTEC criterion uses the largest deviation sustained for the chosen number of seconds, so a single outlier epoch cannot set the state. Defaults are placeholders, not validated values.
         """)
 
 with st.sidebar:
@@ -196,7 +199,7 @@ if st.session_state.skipped:
 if not results:
     st.caption("No hours processed in this session yet.")
 else:
-    evals = {k: evaluate_state(v["summary"], v["epochs"], thresholds, spike_sigma) for k, v in results.items()}
+    evals = {k: evaluate_state(v["summary"], v["epochs"], thresholds, spike_sigma, min_run) for k, v in results.items()}
     rows = []
     for key, item in results.items():
         m, s = item["meta"], item["summary"]
@@ -279,6 +282,7 @@ else:
         else:
             st.info("No geometry or tracking columns found for this slot.")
     with tab_rng:
+        st.caption("DR is shown exactly as the receiver reports it. Confirm its definition in the receiver manual before treating it as carrier phase.")
         fig = ranging_figure(epochs, meta, intervals, **common)
         if fig:
             st.plotly_chart(fig)

@@ -359,11 +359,15 @@ def _level(value, pair) -> int | None:
     return 2 if value >= pair[1] else 1 if value >= pair[0] else 0
 
 
-def evaluate_state(summary: dict, epochs: pd.DataFrame, thresholds: dict | None = None, spike_sigma: float = 3.0) -> dict:
+def evaluate_state(summary: dict, epochs: pd.DataFrame, thresholds: dict | None = None, spike_sigma: float = 2.5,
+                   min_run: int = 5) -> dict:
     th = {**DEFAULT_STATE_THRESHOLDS, **(thresholds or {})}
     rows = [
         ("Model-positive window fraction", summary["anomaly_windows"] / max(summary["windows"], 1), th["ml_fraction"]),
-        ("Peak |ΔsTEC| (TECU)", float(epochs["delta_sTEC"].abs().max()), th["dstec_tecu"]),
+        # Sustained peak: the largest |ΔsTEC| that holds for at least min_run consecutive epochs,
+        # so one outlier epoch cannot set the state on its own.
+        (f"Peak |ΔsTEC| sustained ≥ {min_run} s (TECU)",
+         float(epochs["delta_sTEC"].abs().rolling(max(int(min_run), 1)).min().max()), th["dstec_tecu"]),
     ]
     for tag, name in (("l5", "L5"), ("s", "S")):
         if f"s4_{tag}" in epochs and epochs[f"s4_{tag}"].notna().any():

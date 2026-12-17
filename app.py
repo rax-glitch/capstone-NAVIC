@@ -6,7 +6,7 @@ import streamlit as st
 from navic_pipeline import (
     DEFAULT_CHANNEL, DEFAULT_STATE_THRESHOLDS, MAX_HOURS, N_CHANNELS, TARGET_PRN,
     analyse_hour, channel_prn_report, display_shift_seconds, evaluate_state, irnsst_minus_utc,
-    list_zip_hours, load_model, process_zip, read_csv_upload, timestamp_summary,
+    list_zip_hours, load_model, process_zip, read_csv_upload, timestamp_summary, calibrate_thresholds,
 )
 from style import inject_css, page_header, sidebar_brand, sidebar_note
 from plots import day_figure, geometry_figure, merge_positive_windows, ranging_figure, signal_figure, tec_figure
@@ -31,6 +31,40 @@ if "hour_results" not in st.session_state:
 if "skipped" not in st.session_state:
     st.session_state.skipped = []
 
+# State thresholds live in session state so a calibration callback can fill them in.
+_D = DEFAULT_STATE_THRESHOLDS
+THRESHOLD_DEFAULTS = {
+    "th_ml_lo": _D["ml_fraction"][0], "th_ml_hi": _D["ml_fraction"][1],
+    "th_te_lo": _D["dstec_tecu"][0], "th_te_hi": _D["dstec_tecu"][1],
+    "th_s4_lo": _D["s4"][0], "th_s4_hi": _D["s4"][1], "th_min_run": 5,
+    "cal_p_lo": 95.0, "cal_p_hi": 99.0,
+}
+for _k, _v in THRESHOLD_DEFAULTS.items():
+    st.session_state.setdefault(_k, _v)
+st.session_state.setdefault("calibration", None)
+
+
+def apply_calibration():
+    """Button callback: runs before the next script run, so the sidebar widgets pick up the new values."""
+    keys = [k for k in st.session_state.get("quiet_hours", []) if k in st.session_state.hour_results]
+    try:
+        cal = calibrate_thresholds([st.session_state.hour_results[k] for k in keys], int(st.session_state.th_min_run),
+                                   float(st.session_state.cal_p_lo), float(st.session_state.cal_p_hi))
+    except ValueError as exc:
+        st.session_state.calibration = {"error": str(exc)}
+        return
+    for name, key in (("ml_fraction", "ml"), ("dstec_tecu", "te"), ("s4", "s4")):
+        if name in cal["thresholds"]:
+            lo, hi = cal["thresholds"][name]
+            st.session_state[f"th_{key}_lo"], st.session_state[f"th_{key}_hi"] = float(lo), float(hi)
+    st.session_state.calibration = cal
+
+
+def reset_thresholds():
+    for k in [k for k in THRESHOLD_DEFAULTS if k.startswith("th_")]:
+        st.session_state[k] = THRESHOLD_DEFAULTS[k]
+    st.session_state.calibration = None
+
 # ----------------------------------------------------------------------------
 # Sidebar settings
 # ----------------------------------------------------------------------------
@@ -48,15 +82,18 @@ with st.sidebar:
     spike_sigma = st.slider("TEC spike threshold (σ from background)", 2.0, 6.0, 2.5, 0.5,
                              help="Display only: does not change the model. 2.5σ matches the training label rule.")
     with st.expander("State thresholds (Disturbed / Severe)"):
-        st.caption("Placeholders. Calibrate against quiet-day statistics before quoting results.")
-        d = DEFAULT_STATE_THRESHOLDS
-        ml_lo = st.number_input("Positive-window fraction: Disturbed ≥", 0.0, 1.0, d["ml_fraction"][0], 0.05)
-        ml_hi = st.number_input("Positive-window fraction: Severe ≥", 0.0, 1.0, d["ml_fraction"][1], 0.05)
-        te_lo = st.number_input("Peak |ΔsTEC| (TECU): Disturbed ≥", 0.0, 100.0, d["dstec_tecu"][0], 0.5)
-        te_hi = st.number_input("Peak |ΔsTEC| (TECU): Severe ≥", 0.0, 100.0, d["dstec_tecu"][1], 0.5)
-        s4_lo = st.number_input("S4 proxy: Disturbed ≥", 0.0, 2.0, d["s4"][0], 0.05)
-        s4_hi = st.number_input("S4 proxy: Severe ≥", 0.0, 2.0, d["s4"][1], 0.05)
-        min_run = int(st.number_input("ΔsTEC must hold for at least (s)", 1, 60, 5, 1,
+        cal = st.session_state.calibration
+        if cal and "n" in cal:
+            st.caption(f"Calibrated from {cal['n']} quiet hour(s): Disturbed = P{cal['p'][0]:g}, Severe = P{cal['p'][1]:g}.")
+        else:
+            st.caption("Placeholders. Use 'Calibrate thresholds from quiet hours' under Processed hours, or set your own.")
+        ml_lo = st.number_input("Positive-window fraction: Disturbed ≥", 0.0, 1.0, step=0.05, key="th_ml_lo")
+        ml_hi = st.number_input("Positive-window fraction: Severe ≥", 0.0, 1.0, step=0.05, key="th_ml_hi")
+        te_lo = st.number_input("Peak |ΔsTEC| (TECU): Disturbed ≥", 0.0, 100.0, step=0.5, key="th_te_lo")
+        te_hi = st.number_input("Peak |ΔsTEC| (TECU): Severe ≥", 0.0, 100.0, step=0.5, key="th_te_hi")
+        s4_lo = st.number_input("S4 proxy: Disturbed ≥", 0.0, 2.0, step=0.05, key="th_s4_lo")
+        s4_hi = st.number_input("S4 proxy: Severe ≥", 0.0, 2.0, step=0.05, key="th_s4_hi")
+        min_run = int(st.number_input("ΔsTEC must hold for at least (s)", 1, 60, step=1, key="th_min_run",
                                       help="A single-epoch spike cannot set the state; the deviation must last this many consecutive seconds."))
     with st.expander("Campaign years (week-rollover resolution)"):
         era_start, era_end = st.slider("Observation years", 2013, 2035, (2015, 2016),
@@ -215,6 +252,29 @@ else:
             "State": evals[key]["state"],
         })
     st.dataframe(pd.DataFrame(rows), hide_index=True)
+
+    with st.expander("Calibrate thresholds from quiet hours"):
+        st.caption("Select hours you know were geomagnetically quiet (check Kp or Dst for that date; the app cannot know). "
+                   "Disturbed and Severe become percentiles of those hours' own values. Use as many quiet hours as you can.")
+        st.multiselect("Quiet hours", list(results.keys()), key="quiet_hours",
+                       format_func=lambda k: f"{results[k]['meta']['start_irnsst']:%Y-%m-%d %H:%M} IRNSST · slot {results[k]['channel']}")
+        pc1, pc2 = st.columns(2)
+        pc1.number_input("Disturbed percentile", 50.0, 99.0, step=1.0, key="cal_p_lo")
+        pc2.number_input("Severe percentile", 51.0, 100.0, step=1.0, key="cal_p_hi")
+        b1, b2, _ = st.columns([1.3, 1, 2])
+        b1.button("Set thresholds from selected hours", type="primary", on_click=apply_calibration,
+                  disabled=not st.session_state.get("quiet_hours"))
+        b2.button("Reset to defaults", on_click=reset_thresholds)
+        cal = st.session_state.calibration
+        if cal and "error" in cal:
+            st.error(cal["error"])
+        elif cal:
+            if cal["n"] < 5:
+                st.warning(f"Only {cal['n']} hour(s) selected. Percentiles from so few hours are unreliable; with fewer than 10, Severe is close to the largest value seen.")
+            st.caption("Per-hour values used (S4 is the larger of the L5 and S hourly peaks):")
+            show = cal["table"].round(3).rename(columns={"ml_fraction": "positive-window fraction",
+                                                         "dstec_tecu": f"sustained |ΔsTEC| ≥ {cal['min_run']} s (TECU)", "s4": "S4 proxy peak"})
+            st.dataframe(show, hide_index=True)
 
     # ------------------------------------------------------------------------
     # 4. Day overview (all processed hours on one real-time axis)
